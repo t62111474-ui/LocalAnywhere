@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LocalAnywhere</title>
+<style>
+:root{--bg:#0f1318;--panel:#171d25;--line:#273040;--text:#e6ebf2;--mute:#8d9ab0;--accent:#4aa3ff;--ok:#3ecf8e;--bad:#ff6b6b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,Segoe UI,sans-serif}
+a{color:var(--accent);cursor:pointer;text-decoration:none}a:hover{text-decoration:underline}
+.hidden{display:none!important}
+header{display:flex;align-items:center;gap:6px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+header b{margin-right:14px;font-size:16px}
+nav{display:flex;gap:4px;flex-wrap:wrap;flex:1}
+nav button{background:none;border:0;color:var(--mute);padding:7px 12px;border-radius:6px;cursor:pointer;font:inherit}
+nav button.on,nav button:hover{background:#222b38;color:var(--text)}
+main{padding:18px 16px;max-width:1100px;margin:0 auto}
+h2{margin:0 0 14px}h3{margin:22px 0 8px}
+input,select,textarea{background:#0d1117;border:1px solid var(--line);color:var(--text);border-radius:6px;padding:7px 9px;font:inherit}
+textarea{width:100%;font-family:Consolas,monospace;font-size:13px}
+button{background:var(--accent);color:#04101f;border:0;border-radius:6px;padding:7px 13px;cursor:pointer;font:inherit;font-weight:600}
+button.sec{background:#2a3446;color:var(--text)}button.bad{background:var(--bad);color:#2b0505}
+button:disabled{opacity:.5}
+.row{display:flex;gap:8px;margin:8px 0;align-items:center;flex-wrap:wrap}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;word-break:break-all}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mute);font-weight:500}
+pre.out{background:#080b0f;border:1px solid var(--line);border-radius:8px;padding:12px;min-height:260px;max-height:55vh;overflow:auto;white-space:pre-wrap;word-break:break-word;font:13px Consolas,monospace}
+.ok{color:var(--ok)}.badtxt{color:var(--bad)}.err{color:var(--bad)}.mute{color:var(--mute)}
+#auth{max-width:340px;margin:12vh auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px}
+#auth input{width:100%;margin:8px 0}
+#toast{position:fixed;bottom:18px;right:18px;background:#222b38;border:1px solid var(--line);padding:10px 14px;border-radius:8px;max-width:420px}
+</style>
+</head>
+<body>
+<div id="auth" class="hidden">
+  <h2 id="authTitle">LocalAnywhere</h2>
+  <p class="mute" id="authHint"></p>
+  <input id="pw" type="password" placeholder="Password" autocomplete="current-password">
+  <button id="authBtn" style="width:100%">Continue</button>
+  <p id="authErr" class="err"></p>
+</div>
+<div id="app" class="hidden">
+  <header>
+    <b>&#9889; LocalAnywhere</b>
+    <nav>
+      <button data-tab="dashboard">Dashboard</button>
+      <button data-tab="files">Files</button>
+      <button data-tab="console">Console</button>
+      <button data-tab="webapps">Web apps</button>
+      <button data-tab="tasks">Tasks</button>
+      <button data-tab="database">Database</button>
+      <button data-tab="services">Services</button>
+    </nav>
+    <button class="sec" data-act="logout">Log out</button>
+  </header>
+  <main id="view"></main>
+</div>
+<div id="toast" class="hidden"></div>
+<input type="file" id="up" multiple class="hidden">
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const join = (a, b) => a ? a + '/' + b : b;
+const fmtSize = n => n < 1024 ? n + ' B' : n < 1048576 ? (n/1024).toFixed(1) + ' KB' : (n/1048576).toFixed(1) + ' MB';
+let tab = 'dashboard', fcwd = '', ed = null;
+let cons = {job: null, since: 0, out: '', timer: null, cmd: '', cwd: ''};
+let authMode = 'login';
+
+function toast(msg, bad) {
+  const t = $('#toast'); t.textContent = msg; t.className = ''; t.style.color = bad ? 'var(--bad)' : '';
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.className = 'hidden', 3500);
+}
+async function api(path, body, opts) {
+  const o = {credentials: 'same-origin'};
+  if (body !== undefined) { o.method = 'POST'; o.headers = {'Content-Type': 'application/json'}; o.body = JSON.stringify(body); }
+  Object.assign(o, opts || {});
+  const r = await fetch(path, o);
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  if (r.status === 401 && path !== '/api/login') { showAuth(); throw new Error('auth'); }
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+async function guard(fn) { try { return await fn(); } catch (e) { if (e.message !== 'auth') toast(e.message, true); } }
+
+/* ---------- auth ---------- */
+async function boot() {
+  const s = await fetch('/api/status').then(r => r.json());
+  if (s.authed) { showApp(); } else { authMode = s.configured ? 'login' : 'setup'; showAuth(); }
+}
+function showAuth() {
+  $('#app').classList.add('hidden'); $('#auth').classList.remove('hidden');
+  $('#authTitle').textContent = authMode === 'setup' ? 'Create your password' : 'LocalAnywhere login';
+  $('#authHint').textContent = authMode === 'setup' ? 'First run: choose a password (min 4 characters).' : '';
+  $('#pw').value = ''; $('#pw').focus();
+}
+async function doAuth() {
+  $('#authErr').textContent = '';
+  try {
+    await api(authMode === 'setup' ? '/api/setup' : '/api/login', {password: $('#pw').value});
+    showApp();
+  } catch (e) { $('#authErr').textContent = e.message; }
+}
+function showApp() { $('#auth').classList.add('hidden'); $('#app').classList.remove('hidden'); show(tab); }
+
+/* ---------- views ---------- */
+const views = {dashboard, files, console: consoleView, webapps, tasks, database, services};
+async function show(t) {
+  tab = t;
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+  try { await views[t](); } catch (e) { if (e.message !== 'auth') $('#view').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; }
+}
+
+async function dashboard() {
+  const i = await api('/api/info');
+  $('#view').innerHTML = `<h2>Dashboard</h2>
+  <div class="cards">
+    <div class="card"><b>Python</b><br>${esc(i.python)}<br><small class="mute">${esc(i.python_path)}</small></div>
+    <div class="card"><b>Workspace</b><br><small class="mute">${esc(i.workspace)}</small></div>
+    <div class="card"><b>Web apps</b><br>${i.apps_running} running / ${i.apps_total} total</div>
+    <div class="card"><b>Scheduled tasks</b><br>${i.tasks_enabled} enabled</div>
+  </div>
+  <h3>Portable tools found (${esc(i.tools_root)})</h3>
+  <table><tr><th>Tool</th><th>Status</th><th>Path</th></tr>
+  ${i.tools.map(t => `<tr><td>${esc(t.name)}</td><td class="${t.found ? 'ok' : 'badtxt'}">${t.found ? 'found' : 'not found'}</td><td class="mute">${esc(t.path)}</td></tr>`).join('')}
+  </table>
+  <p class="mute">Tools found here are added to PATH for every console command and web app, so <code>ffmpeg</code>, <code>ollama</code> and <code>pip</code> work directly.</p>`;
+}
+
+async function files() {
+  if (ed) return editor();
+  const d = await api('/api/files?path=' + encodeURIComponent(fcwd));
+  let acc = '';
+  const crumbs = ['<a data-act="cd" data-p="">workspace</a>'];
+  fcwd.split('/').filter(Boolean).forEach(p => { acc = join(acc, p); crumbs.push(`<a data-act="cd" data-p="${esc(acc)}">${esc(p)}</a>`); });
+  $('#view').innerHTML = `<h2>Files</h2>
+  <div class="row"><span>${crumbs.join(' / ')}</span></div>
+  <div class="row"><button data-act="newfile">New file</button><button class="sec" data-act="newdir">New folder</button><button class="sec" data-act="upload">Upload</button></div>
+  <table><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr>
+  ${d.entries.map(e => { const p = join(fcwd, e.name); return `<tr>
+    <td>${e.dir ? '&#128193;' : '&#128196;'} <a data-act="${e.dir ? 'cd' : 'edit'}" data-p="${esc(p)}">${esc(e.name)}</a></td>
+    <td>${e.dir ? '' : fmtSize(e.size)}</td><td class="mute">${e.mtime}</td>
+    <td>${e.dir ? '' : `<a href="/api/download?path=${encodeURIComponent(p)}">download</a> &middot; `}<a data-act="rename" data-p="${esc(p)}">rename</a> &middot; <a data-act="del" data-p="${esc(p)}">delete</a></td></tr>`; }).join('') || '<tr><td colspan="4" class="mute">Empty folder</td></tr>'}
+  </table>`;
+}
+async function openEditor(p) {
+  const r = await api('/api/file?path=' + encodeURIComponent(p));
+  ed = {path: p, content: r.content}; editor();
+}
+function editor() {
+  const isPy = ed.path.toLowerCase().endsWith('.py');
+  $('#view').innerHTML = `<h2>${esc(ed.path)}</h2>
+  <div class="row"><button data-act="save">Save</button>${isPy ? '<button class="sec" data-act="runfile">Save &amp; run in console</button>' : ''}<button class="sec" data-act="closeed">Close</button></div>
+  <textarea id="edta" rows="26" spellcheck="false"></textarea>`;
+  $('#edta').value = ed.content;
+  $('#edta').addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); A.save(); }
+    if (e.key === 'Tab') { e.preventDefault(); const t = e.target, s = t.selectionStart; t.value = t.value.slice(0, s) + '    ' + t.value.slice(t.selectionEnd); t.selectionStart = t.selectionEnd = s + 4; }
+  });
+}
+
+function consoleView() {
+  $('#view').innerHTML = `<h2>Console</h2>
+  <div class="row"><input id="ccwd" placeholder="folder in workspace" style="width:190px" value="${esc(cons.cwd)}">
+  <input id="ccmd" placeholder="command, e.g.  python scripts/hello.py" style="flex:1;min-width:220px" value="${esc(cons.cmd)}">
+  <button data-act="run">Run</button><button class="bad" data-act="kill">Stop</button></div>
+  <div class="row"><small class="mute">Quick:</small>
+  ${['python --version', 'pip list', 'pip install flask', 'ffmpeg -version', 'ollama list', 'python -i'].map(c => `<button class="sec" data-act="quick" data-c="${c}">${c}</button>`).join('')}</div>
+  <pre class="out" id="cout"></pre>
+  <div class="row"><input id="cin" placeholder="send a line of input to the running program" style="flex:1"><button class="sec" data-act="send">Send</button></div>`;
+  $('#cout').textContent = cons.out; $('#cout').scrollTop = 1e9;
+}
+async function pollJob() {
+  if (!cons.job) return;
+  try {
+    const r = await api(`/api/job?id=${cons.job}&since=${cons.since}`);
+    if (r.output) { cons.out += r.output; cons.since = r.next; }
+    if (r.done) { cons.out += `\n[finished, exit code ${r.rc}]\n`; cons.job = null; }
+    else cons.timer = setTimeout(pollJob, 400);
+  } catch (e) { cons.job = null; cons.out += '\n[lost connection to job]\n'; }
+  const o = $('#cout'); if (o) { o.textContent = cons.out; o.scrollTop = o.scrollHeight; }
+}
+async function startRun(cmd, cwd) {
+  clearTimeout(cons.timer);
+  cons.cmd = cmd; cons.cwd = cwd; cons.out = '$ ' + cmd + '\n'; cons.since = 0;
+  const r = await api('/api/run', {command: cmd, cwd});
+  cons.job = r.id; show('console').then(pollJob);
+}
+
+async function webapps() {
+  const d = await api('/api/webapps');
+  $('#view').innerHTML = `<h2>Web apps</h2>
+  <table><tr><th>Name</th><th>Folder</th><th>Entry</th><th>Port</th><th>Status</th><th></th></tr>
+  ${d.apps.map(a => `<tr><td>${esc(a.name)}${a.autostart ? ' <small class="mute">(autostart)</small>' : ''}</td><td>${esc(a.folder)}</td><td>${esc(a.entry)}</td><td>${a.port}</td>
+  <td class="${a.running ? 'ok' : 'mute'}">${a.running ? 'running' : 'stopped'}</td>
+  <td>${a.running ? `<a href="${a.url}" target="_blank">open</a> &middot; <a data-act="appstop" data-id="${a.id}">stop</a>` : `<a data-act="appstart" data-id="${a.id}">start</a>`}
+   &middot; <a data-act="applog" data-id="${a.id}">log</a> &middot; <a data-act="appdel" data-id="${a.id}">delete</a></td></tr>`).join('') || '<tr><td colspan="6" class="mute">No web apps yet</td></tr>'}
+  </table>
+  <h3>Add a web app</h3>
+  <div class="row"><input id="wn" placeholder="name"><input id="wf" placeholder="folder in workspace (e.g. myproject)"><input id="we" placeholder="module:object" value="app:application">
+  <label><input type="checkbox" id="wa"> start with LocalAnywhere</label><button data-act="appadd">Add</button></div>
+  <p class="mute">Any WSGI app works. Plain WSGI: <code>app:application</code>. After <code>pip install flask</code> (Console tab) a Flask app is <code>app:app</code>.</p>
+  <pre class="out hidden" id="alog" style="min-height:120px"></pre>`;
+}
+
+async function tasks() {
+  const d = await api('/api/tasks');
+  $('#view').innerHTML = `<h2>Scheduled tasks</h2>
+  <table><tr><th>Name</th><th>Command</th><th>Schedule</th><th>Last run</th><th>Status</th><th></th></tr>
+  ${d.tasks.map(t => `<tr><td>${esc(t.name)}${t.enabled ? '' : ' <small class="mute">(paused)</small>'}</td><td><code>${esc(t.command)}</code><br><small class="mute">in ${esc(t.cwd || '/')}</small></td>
+  <td>${t.kind === 'interval' ? 'every ' + esc(t.value) + ' min' : 'daily ' + esc(t.value)}</td><td class="mute">${esc((t.last_run || '').replace('T', ' '))}</td><td>${esc(t.running ? 'running' : t.last_status || '')}</td>
+  <td><a data-act="taskrun" data-id="${t.id}">run now</a> &middot; <a data-act="tasktoggle" data-id="${t.id}">${t.enabled ? 'pause' : 'resume'}</a> &middot; <a data-act="tasklog" data-id="${t.id}">log</a> &middot; <a data-act="taskdel" data-id="${t.id}">delete</a></td></tr>`).join('') || '<tr><td colspan="6" class="mute">No tasks yet</td></tr>'}
+  </table>
+  <h3>Add a task</h3>
+  <div class="row"><input id="tn" placeholder="name"><input id="tc" placeholder="command, e.g. python scripts/hello.py" style="flex:1;min-width:220px"><input id="tw" placeholder="folder (optional)">
+  <select id="tk"><option value="interval">every N minutes</option><option value="daily">daily at HH:MM</option></select><input id="tv" placeholder="30  or  03:30" style="width:110px"><button data-act="taskadd">Add</button></div>
+  <pre class="out hidden" id="tlog" style="min-height:120px"></pre>`;
+}
+
+let dbSel = '', dbSql = 'select name from sqlite_master where type=\'table\';';
+async function database() {
+  const d = await api('/api/dbfiles');
+  if (!dbSel && d.files.length) dbSel = d.files[0];
+  $('#view').innerHTML = `<h2>SQLite browser</h2>
+  <div class="row"><select id="dbs">${d.files.map(f => `<option ${f === dbSel ? 'selected' : ''}>${esc(f)}</option>`).join('')}</select>
+  <input id="dbn" placeholder="or type a path (new file allowed)" style="width:260px" value="">
+  <span class="mute">${d.files.length ? '' : 'No .db files in the workspace yet - type a path to create one.'}</span></div>
+  <textarea id="sql" rows="5" spellcheck="false">${esc(dbSql)}</textarea>
+  <div class="row"><button data-act="sql">Run SQL</button></div><div id="sqlres"></div>`;
+}
+
+async function services() {
+  const d = await api('/api/services');
+  $('#view').innerHTML = `<h2>Services</h2>
+  <table><tr><th>Service</th><th>Port</th><th>Status</th><th></th></tr>
+  ${d.services.map(s => `<tr><td>${esc(s.label)}</td><td>${s.port}</td><td class="${s.running ? 'ok' : 'mute'}">${s.running ? 'running' : 'stopped'}</td>
+  <td>${s.controllable ? (s.running ? (s.started_here ? `<a data-act="svcstop" data-n="${s.name}">stop</a>` : '<span class="mute">started elsewhere</span>') : `<a data-act="svcstart" data-n="${s.name}">start</a>`) : '<span class="mute">status only</span>'}</td></tr>`).join('')}
+  </table>
+  <p class="mute">MySQL starts the portable XAMPP <code>mysqld.exe</code> in your tools folder. Ollama is only monitored.</p>`;
+}
+
+/* ---------- actions ---------- */
+const A = {
+  logout: () => guard(async () => { await api('/api/logout', {}); authMode = 'login'; showAuth(); }),
+  cd: d => { fcwd = d.p; ed = null; show('files'); },
+  edit: d => guard(() => openEditor(d.p)),
+  closeed: () => { ed = null; show('files'); },
+  save: () => guard(async () => { ed.content = $('#edta').value; await api('/api/file', {path: ed.path, content: ed.content}); toast('Saved'); }),
+  runfile: () => guard(async () => {
+    await A.save();
+    const i = ed.path.lastIndexOf('/'); const dir = i < 0 ? '' : ed.path.slice(0, i), name = ed.path.slice(i + 1);
+    ed = null; await startRun('python "' + name + '"', dir);
+  }),
+  newfile: () => { const n = prompt('New file name:'); if (n) guard(async () => { await api('/api/file', {path: join(fcwd, n), content: ''}); await openEditor(join(fcwd, n)); show('files'); }); },
+  newdir: () => { const n = prompt('New folder name:'); if (n) guard(async () => { await api('/api/mkdir', {path: join(fcwd, n)}); show('files'); }); },
+  upload: () => $('#up').click(),
+  rename: d => { const n = prompt('New path (relative to workspace):', d.p); if (n && n !== d.p) guard(async () => { await api('/api/rename', {path: d.p, new: n}); show('files'); }); },
+  del: d => { if (confirm('Delete ' + d.p + ' ?')) guard(async () => { await api('/api/delete', {path: d.p}); show('files'); }); },
+  run: () => guard(() => startRun($('#ccmd').value.trim(), $('#ccwd').value.trim())),
+  quick: d => { $('#ccmd').value = d.c; A.run(); },
+  kill: () => guard(async () => { if (cons.job) await api('/api/job/kill', {id: cons.job}); }),
+  send: () => guard(async () => { const el = $('#cin'); if (cons.job) { cons.out += el.value + '\n'; await api('/api/job/input', {id: cons.job, text: el.value}); el.value = ''; } }),
+  appadd: () => guard(async () => { await api('/api/webapps', {name: $('#wn').value, folder: $('#wf').value, entry: $('#we').value, autostart: $('#wa').checked}); show('webapps'); }),
+  appstart: d => guard(async () => { await api(`/api/webapps/${d.id}/start`, {}); show('webapps'); }),
+  appstop: d => guard(async () => { await api(`/api/webapps/${d.id}/stop`, {}); show('webapps'); }),
+  appdel: d => { if (confirm('Delete this web app entry? (files are kept)')) guard(async () => { await api(`/api/webapps/${d.id}/delete`, {}); show('webapps'); }); },
+  applog: d => guard(async () => { const r = await api(`/api/webapps/${d.id}/log`); const el = $('#alog'); el.classList.remove('hidden'); el.textContent = r.log || '(empty)'; el.scrollTop = 1e9; }),
+  taskadd: () => guard(async () => { await api('/api/tasks', {name: $('#tn').value, command: $('#tc').value, cwd: $('#tw').value, kind: $('#tk').value, value: $('#tv').value}); show('tasks'); }),
+  taskrun: d => guard(async () => { await api(`/api/tasks/${d.id}/run`, {}); toast('Started'); setTimeout(() => show('tasks'), 800); }),
+  tasktoggle: d => guard(async () => { await api(`/api/tasks/${d.id}/toggle`, {}); show('tasks'); }),
+  taskdel: d => { if (confirm('Delete this task?')) guard(async () => { await api(`/api/tasks/${d.id}/delete`, {}); show('tasks'); }); },
+  tasklog: d => guard(async () => { const r = await api(`/api/tasks/${d.id}/log`); const el = $('#tlog'); el.classList.remove('hidden'); el.textContent = r.log || '(empty)'; }),
+  sql: () => guard(async () => {
+    dbSel = $('#dbn').value.trim() || $('#dbs').value; dbSql = $('#sql').value;
+    const r = await api('/api/sql', {db: dbSel, sql: dbSql});
+    $('#sqlres').innerHTML = r.columns.length
+      ? `<table><tr>${r.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr>${r.rows.map(row => `<tr>${row.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table><p class="mute">${r.rows.length} row(s) shown</p>`
+      : `<p class="ok">OK (${r.changed} row(s) changed)</p>`;
+  }),
+  svcstart: d => guard(async () => { await api(`/api/services/${d.n}/start`, {}); show('services'); }),
+  svcstop: d => guard(async () => { await api(`/api/services/${d.n}/stop`, {}); show('services'); }),
+};
+
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-tab]'); if (t) { ed = null; return show(t.dataset.tab); }
+  const b = e.target.closest('[data-act]'); if (b && A[b.dataset.act]) { e.preventDefault(); A[b.dataset.act](b.dataset); }
+});
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  if (e.target.id === 'pw') doAuth();
+  if (e.target.id === 'ccmd') A.run();
+  if (e.target.id === 'cin') A.send();
+});
+document.addEventListener('change', e => {
+  if (e.target.id !== 'up') return;
+  guard(async () => {
+    for (const f of e.target.files)
+      await api(`/api/upload?path=${encodeURIComponent(fcwd)}&name=${encodeURIComponent(f.name)}`, undefined, {method: 'POST', body: f});
+    e.target.value = ''; toast('Uploaded'); show('files');
+  });
+});
+$('#authBtn').addEventListener('click', doAuth);
+boot();
+</script>
+</body>
+</html>
